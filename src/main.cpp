@@ -23,8 +23,82 @@ constexpr UINT_PTR kTimerPollId = 1;
 constexpr UINT_PTR kTimerReconnectId = 2;
 
 constexpr UINT kCmdDesktopBase = 1000;
+constexpr UINT kCmdAutoStart = 2000;
 constexpr UINT kCmdRefresh = 2001;
 constexpr UINT kCmdExit = 2002;
+
+constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValueName[] = L"VDesktopSelector";
+
+std::wstring GetCurrentExePath() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < path.size()) {
+            path.resize(len);
+            return path;
+        }
+        if (path.size() >= 32768) {
+            return {};
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+bool IsAutoStartEnabled() {
+    DWORD size = 0;
+    LSTATUS st = RegGetValueW(
+        HKEY_CURRENT_USER,
+        kRunKeyPath,
+        kRunValueName,
+        RRF_RT_REG_SZ,
+        nullptr,
+        nullptr,
+        &size);
+    return st == ERROR_SUCCESS && size > sizeof(wchar_t);
+}
+
+bool SetAutoStartEnabled(bool enable) {
+    HKEY key = nullptr;
+    LSTATUS st = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        kRunKeyPath,
+        0,
+        nullptr,
+        0,
+        KEY_SET_VALUE,
+        nullptr,
+        &key,
+        nullptr);
+    if (st != ERROR_SUCCESS || !key) {
+        return false;
+    }
+
+    bool ok = false;
+    if (enable) {
+        std::wstring exePath = GetCurrentExePath();
+        if (!exePath.empty()) {
+            std::wstring value = L"\"" + exePath + L"\"";
+            const DWORD bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+            ok = (RegSetValueExW(
+                      key,
+                      kRunValueName,
+                      0,
+                      REG_SZ,
+                      reinterpret_cast<const BYTE*>(value.c_str()),
+                      bytes) == ERROR_SUCCESS);
+        }
+    } else {
+        LSTATUS del = RegDeleteValueW(key, kRunValueName);
+        ok = (del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND);
+    }
+
+    RegCloseKey(key);
+    return ok;
+}
 
 bool DesktopsEqual(const std::vector<DesktopInfo>& a, const std::vector<DesktopInfo>& b) {
     if (a.size() != b.size()) {
@@ -319,6 +393,12 @@ private:
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
 
+        const bool autoStart = IsAutoStartEnabled();
+        AppendMenuW(
+            menu,
+            MF_STRING | (autoStart ? MF_CHECKED : MF_UNCHECKED),
+            kCmdAutoStart,
+            L"Start with Windows");
         AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Refresh");
         AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
@@ -336,6 +416,8 @@ private:
 
         if (cmd == kCmdExit) {
             PostQuitMessage(0);
+        } else if (cmd == kCmdAutoStart) {
+            SetAutoStartEnabled(!autoStart);
         } else if (cmd == kCmdRefresh) {
             bar_.RefreshAccentColor();
             UpdateTrayIconAppearance();
