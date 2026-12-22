@@ -183,14 +183,42 @@ bool TaskbarBar::Create(HINSTANCE instance, SelectCallback onSelect, ContextMenu
     onContextMenu_ = std::move(onContextMenu);
     accentColor_ = QuerySystemAccentColor();
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = &TaskbarBar::WndProc;
-    wc.hInstance = instance_;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kBarClassName;
-    RegisterClassExW(&wc);
+    if (!EnsureWindow()) {
+        return false;
+    }
+
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (taskbar) {
+        EnsureTaskbarOwner(taskbar);
+    }
+    return true;
+}
+
+bool TaskbarBar::EnsureWindow() {
+    if (hwnd_ && IsWindow(hwnd_)) {
+        return true;
+    }
+    hwnd_ = nullptr;
+    visible_ = false;
+    trackingMouse_ = false;
+    hoveredIndex_ = -1;
+
+    if (!instance_) {
+        return false;
+    }
+
+    if (!classRegistered_) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = &TaskbarBar::WndProc;
+        wc.hInstance = instance_;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kBarClassName;
+        if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            classRegistered_ = true;
+        }
+    }
 
     hwnd_ = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -209,12 +237,34 @@ bool TaskbarBar::Create(HINSTANCE instance, SelectCallback onSelect, ContextMenu
     return hwnd_ != nullptr;
 }
 
+bool TaskbarBar::EnsureTaskbarOwner(HWND taskbar) {
+    if (!hwnd_ || !taskbar || !IsWindow(taskbar)) {
+        return false;
+    }
+    if (GetWindow(hwnd_, GW_OWNER) == taskbar) {
+        return false;
+    }
+
+    SetLastError(0);
+    SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(taskbar));
+    return GetWindow(hwnd_, GW_OWNER) == taskbar;
+}
+
+void TaskbarBar::DetachOwner() {
+    if (hwnd_ && IsWindow(hwnd_) && GetWindow(hwnd_, GW_OWNER) != nullptr) {
+        SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, 0);
+    }
+}
+
 void TaskbarBar::Destroy() {
+    DetachOwner();
     if (hwnd_) {
-        DestroyWindow(hwnd_);
+        HWND h = hwnd_;
         hwnd_ = nullptr;
+        DestroyWindow(h);
     }
     visible_ = false;
+    trackingMouse_ = false;
     hoveredIndex_ = -1;
 }
 
@@ -223,7 +273,7 @@ void TaskbarBar::SetDesktops(const std::vector<DesktopInfo>& desktops) {
     if (hoveredIndex_ >= static_cast<int>(desktops_.size())) {
         hoveredIndex_ = -1;
     }
-    UpdateLayoutAndRender(true);
+    SyncWithTaskbar(true, true);
 }
 
 void TaskbarBar::RefreshAccentColor() {
@@ -269,7 +319,10 @@ bool TaskbarBar::ShouldBeVisible(HWND taskbar, RECT& outTaskbarRect) const {
         }
     }
 
-    // Hide if a foreground non-shell window covers the entire monitor (e.g. borderless fullscreen / video)
+    // Hide if a foreground non-shell window covers the entire monitor AND sits
+    // above the taskbar (e.g. borderless fullscreen / video / Win10 Task View).
+    // When the taskbar remains above the foreground window (e.g. Win11 Task View
+    // or taskbar revealed over a fullscreen window), keep the buttons visible.
     HWND fg = GetForegroundWindow();
     if (fg && fg != hwnd_ && !IsShellWindowClass(fg) && IsWindowVisible(fg) && !IsWindowCloaked(fg)) {
         if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == mon) {
@@ -280,7 +333,7 @@ bool TaskbarBar::ShouldBeVisible(HWND taskbar, RECT& outTaskbarRect) const {
                     fgRect.top <= mi.rcMonitor.top &&
                     fgRect.right >= mi.rcMonitor.right &&
                     fgRect.bottom >= mi.rcMonitor.bottom;
-                if (coversMonitor) {
+                if (coversMonitor && IsWindowBehind(taskbar, fg)) {
                     return false;
                 }
             }
@@ -290,20 +343,25 @@ bool TaskbarBar::ShouldBeVisible(HWND taskbar, RECT& outTaskbarRect) const {
     return true;
 }
 
-void TaskbarBar::SyncWithTaskbar(bool forceZOrder) {
-    if (!hwnd_) {
+void TaskbarBar::SyncWithTaskbar(bool forceZOrder, bool forceRedraw) {
+    if (!EnsureWindow()) {
         return;
     }
 
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     RECT tbRect{};
     if (!ShouldBeVisible(taskbar, tbRect)) {
-        if (visible_) {
+        if (visible_ || IsWindowVisible(hwnd_)) {
             ShowWindow(hwnd_, SW_HIDE);
             visible_ = false;
         }
         return;
     }
+
+    // Bind Shell_TrayWnd as Win32 owner so DWM keeps our top-level WS_POPUP
+    // strictly above the taskbar even when Windows promotes Shell_TrayWnd to
+    // ZBID_IMMERSIVE_MOGO (e.g. Task View, Start Menu, Search).
+    const bool ownerChanged = EnsureTaskbarOwner(taskbar);
 
     const UINT newDpi = QueryWindowDpi(taskbar);
     const bool dpiChanged = (newDpi != dpi_);
@@ -338,12 +396,22 @@ void TaskbarBar::SyncWithTaskbar(bool forceZOrder) {
     lastX_ = newX;
     lastY_ = newY;
 
-    if (sizeChanged || dpiChanged || !visible_) {
+    const bool actuallyVisible = (IsWindowVisible(hwnd_) != FALSE);
+    if (!actuallyVisible) {
+        visible_ = false;
+    }
+
+    if (forceRedraw || sizeChanged || dpiChanged || !visible_) {
         RenderLayered();
     }
 
     const bool behindTaskbar = visible_ && IsWindowBehind(hwnd_, taskbar);
-    if (!visible_ || posChanged || sizeChanged || forceZOrder || behindTaskbar) {
+    const bool needZOrder = !visible_ || ownerChanged || forceZOrder || behindTaskbar;
+    if (needZOrder || posChanged || sizeChanged) {
+        UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
+        if (!needZOrder) {
+            flags |= SWP_NOZORDER;
+        }
         SetWindowPos(
             hwnd_,
             HWND_TOPMOST,
@@ -351,54 +419,9 @@ void TaskbarBar::SyncWithTaskbar(bool forceZOrder) {
             lastY_,
             width_,
             height_,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            flags);
         visible_ = true;
     }
-}
-
-void TaskbarBar::UpdateLayoutAndRender(bool forceRedraw) {
-    if (!hwnd_) {
-        return;
-    }
-
-    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    RECT tbRect{};
-    if (!ShouldBeVisible(taskbar, tbRect)) {
-        if (visible_) {
-            ShowWindow(hwnd_, SW_HIDE);
-            visible_ = false;
-        }
-        return;
-    }
-
-    dpi_ = QueryWindowDpi(taskbar);
-    const float scale = static_cast<float>(dpi_) / 96.0f;
-    const int count = static_cast<int>(desktops_.size());
-    const float dotsSpan = count * (kDotDiameterDip * scale) +
-                           std::max(0, count - 1) * (kDotSpacingDip * scale);
-    width_ = std::max(1, static_cast<int>(std::ceil(dotsSpan + 2.0f * kPadXDip * scale)));
-    height_ = std::max(1, static_cast<int>(std::ceil(kDotDiameterDip * scale + 2.0f * kPadYDip * scale)));
-
-    const int tbW = tbRect.right - tbRect.left;
-    const int tbH = tbRect.bottom - tbRect.top;
-    const int leftMargin = MulDiv(kLeftMarginDip, static_cast<int>(dpi_), 96);
-
-    lastX_ = (tbW >= tbH) ? (tbRect.left + leftMargin) : (tbRect.left + std::max(0, (tbW - width_) / 2));
-    lastY_ = (tbW >= tbH) ? (tbRect.top + (tbH - height_) / 2) : (tbRect.top + leftMargin);
-
-    if (forceRedraw) {
-        RenderLayered();
-    }
-
-    SetWindowPos(
-        hwnd_,
-        HWND_TOPMOST,
-        lastX_,
-        lastY_,
-        width_,
-        height_,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    visible_ = true;
 }
 
 void TaskbarBar::RenderLayered() {
@@ -553,6 +576,17 @@ LRESULT CALLBACK TaskbarBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         self->hwnd_ = hwnd;
     } else {
         self = reinterpret_cast<TaskbarBar*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if (self && self->hwnd_ == hwnd) {
+            self->hwnd_ = nullptr;
+            self->visible_ = false;
+            self->trackingMouse_ = false;
+            self->hoveredIndex_ = -1;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     if (self) {
