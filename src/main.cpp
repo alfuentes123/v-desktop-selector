@@ -21,6 +21,14 @@ constexpr UINT kMsgTaskbarSync = WM_APP + 3;
 
 constexpr UINT_PTR kTimerPollId = 1;
 constexpr UINT_PTR kTimerReconnectId = 2;
+constexpr UINT_PTR kTimerSettleId = 3;
+
+#ifndef EVENT_OBJECT_CLOAKED
+constexpr DWORD EVENT_OBJECT_CLOAKED = 0x8017;
+#endif
+#ifndef EVENT_OBJECT_UNCLOAKED
+constexpr DWORD EVENT_OBJECT_UNCLOAKED = 0x8018;
+#endif
 
 constexpr UINT kCmdDesktopBase = 1000;
 constexpr UINT kCmdAutoStart = 2000;
@@ -175,6 +183,7 @@ public:
         if (hostHwnd_) {
             KillTimer(hostHwnd_, kTimerPollId);
             KillTimer(hostHwnd_, kTimerReconnectId);
+            KillTimer(hostHwnd_, kTimerSettleId);
         }
         RemoveTrayIcon();
         bar_.Destroy();
@@ -204,12 +213,15 @@ private:
         if (!s_instance || !s_instance->hostHwnd_) {
             return;
         }
-        if (event == EVENT_SYSTEM_FOREGROUND) {
+        if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MENUPOPUPEND) {
+            PostMessageW(s_instance->hostHwnd_, kMsgTaskbarSync, 1, 0);
+        } else if ((event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED) &&
+                   idObject == OBJID_WINDOW) {
             PostMessageW(s_instance->hostHwnd_, kMsgTaskbarSync, 1, 0);
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && idObject == OBJID_WINDOW) {
             HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
             if (hwnd && hwnd == taskbar) {
-                PostMessageW(s_instance->hostHwnd_, kMsgTaskbarSync, 0, 0);
+                PostMessageW(s_instance->hostHwnd_, kMsgTaskbarSync, 1, 0);
             }
         }
     }
@@ -219,6 +231,24 @@ private:
         fgHook_ = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
+            nullptr,
+            &TrayApp::WinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        menuHook_ = SetWinEventHook(
+            EVENT_SYSTEM_MENUPOPUPEND,
+            EVENT_SYSTEM_MENUPOPUPEND,
+            nullptr,
+            &TrayApp::WinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        cloakHook_ = SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
             nullptr,
             &TrayApp::WinEventProc,
             0,
@@ -240,12 +270,26 @@ private:
             UnhookWinEvent(fgHook_);
             fgHook_ = nullptr;
         }
+        if (menuHook_) {
+            UnhookWinEvent(menuHook_);
+            menuHook_ = nullptr;
+        }
+        if (cloakHook_) {
+            UnhookWinEvent(cloakHook_);
+            cloakHook_ = nullptr;
+        }
         if (locHook_) {
             UnhookWinEvent(locHook_);
             locHook_ = nullptr;
         }
         if (s_instance == this) {
             s_instance = nullptr;
+        }
+    }
+
+    void ScheduleSettleSync() {
+        if (hostHwnd_ && !inContextMenu_) {
+            SetTimer(hostHwnd_, kTimerSettleId, 150, nullptr);
         }
     }
 
@@ -288,6 +332,7 @@ private:
         if (vd_.SwitchToDesktop(desktops_[index].id)) {
             RefreshDesktops(false);
             bar_.SyncWithTaskbar(true);
+            ScheduleSettleSync();
         }
     }
 
@@ -377,6 +422,9 @@ private:
     }
 
     void ShowContextMenu(POINT pt) {
+        if (inContextMenu_) {
+            return;
+        }
         RefreshDesktops(false);
 
         HMENU menu = CreatePopupMenu();
@@ -402,6 +450,9 @@ private:
         AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Refresh");
         AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
+        inContextMenu_ = true;
+        KillTimer(hostHwnd_, kTimerSettleId);
+        bar_.DetachOwner();
         SetForegroundWindow(hostHwnd_);
         const UINT cmd = TrackPopupMenu(
             menu,
@@ -413,19 +464,23 @@ private:
             nullptr);
         PostMessageW(hostHwnd_, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        inContextMenu_ = false;
 
         if (cmd == kCmdExit) {
             PostQuitMessage(0);
-        } else if (cmd == kCmdAutoStart) {
+            return;
+        }
+
+        if (cmd == kCmdAutoStart) {
             SetAutoStartEnabled(!autoStart);
         } else if (cmd == kCmdRefresh) {
             bar_.RefreshAccentColor();
             UpdateTrayIconAppearance();
             RefreshDesktops(true);
-            bar_.SyncWithTaskbar(true);
         } else if (cmd >= kCmdDesktopBase && cmd < kCmdDesktopBase + desktops_.size()) {
             OnSelectDesktop(cmd - kCmdDesktopBase);
         }
+        bar_.SyncWithTaskbar(true);
     }
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -450,7 +505,9 @@ private:
             AddTrayIcon();
             vd_.Shutdown();
             SetTimer(hostHwnd_, kTimerReconnectId, 500, nullptr);
-            bar_.SyncWithTaskbar(true);
+            if (!inContextMenu_) {
+                bar_.SyncWithTaskbar(true);
+            }
             return 0;
         }
 
@@ -464,18 +521,33 @@ private:
                 return 0;
 
             case kMsgDesktopChanged:
-                RefreshDesktops(false);
-                bar_.SyncWithTaskbar(true);
+                if (!inContextMenu_) {
+                    RefreshDesktops(false);
+                    bar_.SyncWithTaskbar(true);
+                    ScheduleSettleSync();
+                }
                 return 0;
 
             case kMsgTaskbarSync:
-                bar_.SyncWithTaskbar(wParam != 0);
+                if (!inContextMenu_) {
+                    bar_.SyncWithTaskbar(wParam != 0);
+                    if (wParam != 0) {
+                        ScheduleSettleSync();
+                    }
+                }
                 return 0;
 
             case WM_TIMER:
                 if (wParam == kTimerPollId) {
-                    RefreshDesktops(false);
-                    bar_.SyncWithTaskbar(false);
+                    if (!inContextMenu_) {
+                        RefreshDesktops(false);
+                        bar_.SyncWithTaskbar(false);
+                    }
+                } else if (wParam == kTimerSettleId) {
+                    KillTimer(hostHwnd_, kTimerSettleId);
+                    if (!inContextMenu_) {
+                        bar_.SyncWithTaskbar(true);
+                    }
                 } else if (wParam == kTimerReconnectId) {
                     KillTimer(hostHwnd_, kTimerReconnectId);
                     ConnectVirtualDesktops();
@@ -492,11 +564,15 @@ private:
                     bar_.RefreshAccentColor();
                     UpdateTrayIconAppearance();
                 }
-                bar_.SyncWithTaskbar(false);
+                if (!inContextMenu_) {
+                    bar_.SyncWithTaskbar(false);
+                }
                 return 0;
 
             case WM_DISPLAYCHANGE:
-                bar_.SyncWithTaskbar(true);
+                if (!inContextMenu_) {
+                    bar_.SyncWithTaskbar(true);
+                }
                 return 0;
 
             case WM_DESTROY:
@@ -517,8 +593,11 @@ private:
     HICON trayIcon_ = nullptr;
     bool ownsTrayIcon_ = false;
     bool trayAdded_ = false;
+    bool inContextMenu_ = false;
 
     HWINEVENTHOOK fgHook_ = nullptr;
+    HWINEVENTHOOK menuHook_ = nullptr;
+    HWINEVENTHOOK cloakHook_ = nullptr;
     HWINEVENTHOOK locHook_ = nullptr;
 
     VirtualDesktopService vd_;

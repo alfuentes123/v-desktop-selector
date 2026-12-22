@@ -28,13 +28,15 @@ public:
 
     void SetDesktops(const std::vector<DesktopInfo>& desktops);
     void RefreshAccentColor();
-    void SyncWithTaskbar(bool forceZOrder = false);
+    void SyncWithTaskbar(bool forceZOrder = false, bool forceRedraw = false);
+    void DetachOwner();
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
-    void UpdateLayoutAndRender(bool forceRedraw);
+    bool EnsureWindow();
+    bool EnsureTaskbarOwner(HWND taskbar);
     void RenderLayered();
     int HitTestDot(int clientX, int clientY) const;
     bool ShouldBeVisible(HWND taskbar, RECT& outTaskbarRect) const;
@@ -42,6 +44,7 @@ private:
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
+    bool classRegistered_ = false;
 
     SelectCallback onSelect_;
     ContextMenuCallback onContextMenu_;
