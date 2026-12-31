@@ -34,9 +34,12 @@ constexpr UINT kCmdDesktopBase = 1000;
 constexpr UINT kCmdAutoStart = 2000;
 constexpr UINT kCmdRefresh = 2001;
 constexpr UINT kCmdExit = 2002;
+constexpr UINT kCmdAlignRight = 2003;
 
 constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValueName[] = L"VDesktopSelector";
+constexpr wchar_t kSettingsKeyPath[] = L"Software\\VDesktopSelector";
+constexpr wchar_t kAlignRightValueName[] = L"AlignRight";
 
 std::wstring GetCurrentExePath() {
     std::wstring path(MAX_PATH, L'\0');
@@ -108,6 +111,31 @@ bool SetAutoStartEnabled(bool enable) {
     return ok;
 }
 
+bool IsRightAlignmentEnabled() {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    return RegGetValueW(
+               HKEY_CURRENT_USER,
+               kSettingsKeyPath,
+               kAlignRightValueName,
+               RRF_RT_REG_DWORD,
+               nullptr,
+               &value,
+               &size) == ERROR_SUCCESS &&
+           value != 0;
+}
+
+bool SetRightAlignmentEnabled(bool enable) {
+    const DWORD value = enable ? 1u : 0u;
+    return RegSetKeyValueW(
+               HKEY_CURRENT_USER,
+               kSettingsKeyPath,
+               kAlignRightValueName,
+               REG_DWORD,
+               &value,
+               static_cast<DWORD>(sizeof(value))) == ERROR_SUCCESS;
+}
+
 bool DesktopsEqual(const std::vector<DesktopInfo>& a, const std::vector<DesktopInfo>& b) {
     if (a.size() != b.size()) {
         return false;
@@ -158,6 +186,7 @@ public:
                 [this](POINT pt) { ShowContextMenu(pt); })) {
             return false;
         }
+        bar_.SetRightAligned(IsRightAlignmentEnabled());
 
         AddTrayIcon();
         ConnectVirtualDesktops();
@@ -441,6 +470,13 @@ private:
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
 
+        const bool alignRight = bar_.IsRightAligned();
+        AppendMenuW(
+            menu,
+            MF_STRING | (alignRight ? MF_CHECKED : MF_UNCHECKED),
+            kCmdAlignRight,
+            L"Align buttons to right");
+
         const bool autoStart = IsAutoStartEnabled();
         AppendMenuW(
             menu,
@@ -471,7 +507,11 @@ private:
             return;
         }
 
-        if (cmd == kCmdAutoStart) {
+        if (cmd == kCmdAlignRight) {
+            const bool enable = !bar_.IsRightAligned();
+            bar_.SetRightAligned(enable);
+            SetRightAlignmentEnabled(enable);
+        } else if (cmd == kCmdAutoStart) {
             SetAutoStartEnabled(!autoStart);
         } else if (cmd == kCmdRefresh) {
             bar_.RefreshAccentColor();

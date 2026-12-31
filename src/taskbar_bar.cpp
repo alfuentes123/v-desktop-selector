@@ -17,7 +17,7 @@ constexpr float kDotSpacingDip = 8.0f;
 constexpr float kStrokeWidthDip = 1.6f;
 constexpr float kPadXDip = 6.0f;
 constexpr float kPadYDip = 6.0f;
-constexpr int kLeftMarginDip = 14;
+constexpr int kEdgeMarginDip = 14;
 
 inline float Clamp01(float v) {
     return std::clamp(v, 0.0f, 1.0f);
@@ -284,6 +284,14 @@ void TaskbarBar::RefreshAccentColor() {
     }
 }
 
+void TaskbarBar::SetRightAligned(bool rightAligned) {
+    if (rightAligned_ == rightAligned) {
+        return;
+    }
+    rightAligned_ = rightAligned;
+    SyncWithTaskbar(true);
+}
+
 bool TaskbarBar::ShouldBeVisible(HWND taskbar, RECT& outTaskbarRect) const {
     if (!taskbar || !IsWindowVisible(taskbar) || desktops_.empty()) {
         return false;
@@ -378,15 +386,27 @@ void TaskbarBar::SyncWithTaskbar(bool forceZOrder, bool forceRedraw) {
 
     const int tbW = tbRect.right - tbRect.left;
     const int tbH = tbRect.bottom - tbRect.top;
-    const int leftMargin = MulDiv(kLeftMarginDip, static_cast<int>(dpi_), 96);
+    const int edgeMargin = MulDiv(kEdgeMarginDip, static_cast<int>(dpi_), 96);
 
-    int newX = tbRect.left + leftMargin;
+    int newX = tbRect.left + edgeMargin;
     int newY = tbRect.top + (tbH - newH) / 2;
+
+    if (rightAligned_) {
+        // Right-align before the notification area rather than covering its icons.
+        int rightEdge = tbRect.right;
+        HWND trayNotify = FindWindowExW(taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+        RECT trayRect{};
+        if (trayNotify && IsWindowVisible(trayNotify) && GetWindowRect(trayNotify, &trayRect) &&
+            trayRect.left > tbRect.left && trayRect.left < tbRect.right) {
+            rightEdge = trayRect.left;
+        }
+        newX = std::max(static_cast<int>(tbRect.left), rightEdge - newW - edgeMargin);
+    }
 
     // Keep within taskbar bounds for narrow vertical taskbars on Windows 10
     if (tbW < tbH) {
         newX = tbRect.left + std::max(0, (tbW - newW) / 2);
-        newY = tbRect.top + leftMargin;
+        newY = tbRect.top + edgeMargin;
     }
 
     const bool sizeChanged = (newW != width_ || newH != height_);

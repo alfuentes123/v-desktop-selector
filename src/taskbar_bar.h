@@ -28,6 +28,8 @@ public:
 
     void SetDesktops(const std::vector<DesktopInfo>& desktops);
     void RefreshAccentColor();
+    void SetRightAligned(bool rightAligned);
+    bool IsRightAligned() const { return rightAligned_; }
     void SyncWithTaskbar(bool forceZOrder = false, bool forceRedraw = false);
     void DetachOwner();
 
@@ -51,6 +53,7 @@ private:
 
     std::vector<DesktopInfo> desktops_;
     COLORREF accentColor_ = RGB(0, 120, 215);
+    bool rightAligned_ = false;
 
     UINT dpi_ = 96;
     int width_ = 0;
